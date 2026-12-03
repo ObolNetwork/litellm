@@ -62,6 +62,17 @@ async def _passthrough_row(update_data):
     return update_data
 
 
+@pytest.fixture(autouse=True)
+def _obol_db_model_storage_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Obol: the fork routes model writes to config.yaml unless a DB is connected *and*
+    STORE_MODEL_IN_DB is on. The tests here mock a DB to exercise upstream's DB path, so
+    enable STORE_MODEL_IN_DB by default; tests that need it off still patch it themselves.
+    Config-only mode is covered by test_model_management_endpoints_config_only.py."""
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+
+
 def _kubernetes_pod_router(
     discovery_enabled: bool | None = True,
     api_base: str = "http://vllm-headless.ns.svc.cluster.local:8000/v1",
@@ -8347,6 +8358,10 @@ def _use_quota_proxy(monkeypatch: pytest.MonkeyPatch, prisma: MagicMock, router:
 _ADMIN: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
 
 
+@pytest.mark.skip(
+    reason="Obol: with STORE_MODEL_IN_DB off, model writes go to config.yaml instead of reaching upstream's "
+    "STORE_MODEL_IN_DB refusal; covered by test_model_management_endpoints_config_only.py"
+)
 @pytest.mark.asyncio
 async def test_team_model_add_rejects_a_route_its_projects_lack_the_quota_for(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.proxy.management_endpoints.model_management_endpoints import add_new_model
@@ -8372,6 +8387,10 @@ async def test_team_model_add_rejects_a_route_its_projects_lack_the_quota_for(mo
     prisma.db.litellm_projecttable.find_many.assert_awaited_once_with(where={"team_id": "media-team"})
 
 
+@pytest.mark.skip(
+    reason="Obol: with STORE_MODEL_IN_DB off, model writes go to config.yaml instead of reaching upstream's "
+    "STORE_MODEL_IN_DB refusal; covered by test_model_management_endpoints_config_only.py"
+)
 @pytest.mark.parametrize(
     ("litellm_params", "project_metadata"),
     [
@@ -8575,6 +8594,10 @@ async def test_team_model_patch_rejects_a_removal_that_moves_its_route_where_its
     assert error.value.message.startswith("projects video-gen list 'jev-latest' without a positive rpm and tpm quota")
 
 
+@pytest.mark.skip(
+    reason="Obol: with STORE_MODEL_IN_DB off, model writes go to config.yaml instead of reaching upstream's "
+    "STORE_MODEL_IN_DB refusal; covered by test_model_management_endpoints_config_only.py"
+)
 @pytest.mark.asyncio
 async def test_team_model_delete_rejects_falling_back_to_a_route_its_projects_lack_quota_for(
     monkeypatch: pytest.MonkeyPatch,
@@ -8593,6 +8616,10 @@ async def test_team_model_delete_rejects_falling_back_to_a_route_its_projects_la
     prisma.db.litellm_proxymodeltable.delete.assert_not_called()
 
 
+@pytest.mark.skip(
+    reason="Obol: with STORE_MODEL_IN_DB off, model writes go to config.yaml instead of reaching upstream's "
+    "STORE_MODEL_IN_DB refusal; covered by test_model_management_endpoints_config_only.py"
+)
 @pytest.mark.asyncio
 async def test_team_model_delete_goes_through_when_nothing_else_serves_its_name(
     monkeypatch: pytest.MonkeyPatch,
@@ -9938,6 +9965,10 @@ class TestModelManagementActorEdges:
         assert "view-only" in str(exc_info.value).lower()
         prisma.db.litellm_proxymodeltable.create.assert_not_called()
 
+    @pytest.mark.skip(
+        reason="Obol: without STORE_MODEL_IN_DB, /model/new manages config.yaml instead of refusing; "
+        "covered by test_model_management_endpoints_config_only.py"
+    )
     @pytest.mark.asyncio
     async def test_add_model_requires_database_storage(self):
         from litellm.proxy._types import ProxyException

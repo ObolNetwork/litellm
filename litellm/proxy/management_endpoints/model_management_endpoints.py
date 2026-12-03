@@ -1,5 +1,5 @@
 """
-Allow proxy admin to add/update/delete models in the db
+Allow proxy admin to add/update/delete models in the db (or config.yaml when no DB is connected).
 
 Currently most endpoints are in `proxy_server.py`, but those should  be moved here over time.
 
@@ -273,6 +273,10 @@ def _raise_environment_reference_denied(denial: _EnvironmentReferenceDenied | No
                 code=status.HTTP_403_FORBIDDEN,
                 param=field,
             )
+
+
+# Obol: serialize concurrent config-file writes when running without a database.
+_config_write_lock: Final = asyncio.Lock()
 
 
 async def update_team(*args, **kwargs):
@@ -1796,12 +1800,22 @@ async def patch_model(
         llm_router,
         premium_user,
         prisma_client,
+        proxy_config,
         request_caller_aliases,
         store_model_in_db,
         user_api_key_cache,
     )
 
     try:
+        if not _is_db_model_storage(prisma_client, store_model_in_db):
+            return await _patch_model_config_only(
+                model_id=model_id,
+                patch_data=patch_data,
+                user_api_key_dict=user_api_key_dict,
+                proxy_config=proxy_config,
+                llm_router=llm_router,
+            )
+
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
@@ -2316,6 +2330,229 @@ async def add_team_model_to_db(
 
 
 _add_team_model_to_db: Final = add_team_model_to_db
+
+
+################################# Config-Only Helpers ##############################
+# Obol: when no database is connected (or STORE_MODEL_IN_DB is off), /model/new,   #
+# /model/delete, /model/update and PATCH /model/{id}/update manage models in the   #
+# in-memory router and persist them to config.yaml (via ProxyConfig.save_config).  #
+# Each endpoint dispatches here before upstream's DB-only code, which is left      #
+# untouched.                                                                       #
+####################################################################################
+
+
+class _ConfigStateStore(Protocol):
+    def get_config_state(self) -> Mapping[str, object]: ...
+
+    def update_config_state(self, config: Mapping[str, object]) -> None: ...
+
+    async def save_config(self, new_config: Mapping[str, object]) -> None: ...
+
+
+_CONFIG_ONLY_ADMIN_ERROR: Final = "Only proxy admins can manage models in config-only mode."
+
+
+def _is_db_model_storage(prisma_client: PrismaClient | None, store_model_in_db: bool | None) -> bool:
+    return prisma_client is not None and store_model_in_db is True
+
+
+def _require_config_only_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(status_code=403, detail={"error": _CONFIG_ONLY_ADMIN_ERROR})
+
+
+def _config_model_list(config: Mapping[str, object]) -> list[dict]:
+    model_list = config.get("model_list")
+    return list(model_list) if isinstance(model_list, list) else []
+
+
+def _config_entry_id(entry: object) -> object:
+    if not isinstance(entry, dict):
+        return None
+    model_info = entry.get("model_info")
+    return model_info.get("id") if isinstance(model_info, dict) else None
+
+
+async def _persist_config_model_list(proxy_config: _ConfigStateStore, model_list: list[dict]) -> None:
+    # get_config_state() returns a read-only mapping; build a fresh dict to save.
+    config: Final = {**proxy_config.get_config_state(), "model_list": model_list}
+    await proxy_config.save_config(new_config=config)
+    proxy_config.update_config_state(config=config)
+
+
+async def _add_model_to_config(
+    model_params: Deployment,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_config: _ConfigStateStore,
+    llm_router: Router | None,
+) -> LiteLLM_ProxyModelTable:
+    """Add a model to the in-memory router and persist it to config.yaml."""
+    if llm_router is not None:
+        llm_router.apply(ChangeSet(upsert=[model_params]))
+
+    new_entry: Final = model_params.model_dump(exclude_none=True)
+    # Guarantee model_info.id survives round-tripping through YAML
+    new_entry.setdefault("model_info", {})["id"] = model_params.model_info.id
+    await _persist_config_model_list(proxy_config, [*_config_model_list(proxy_config.get_config_state()), new_entry])
+
+    # Return a response compatible with the DB code path
+    return LiteLLM_ProxyModelTable(
+        model_id=model_params.model_info.id,
+        model_name=model_params.model_name,
+        litellm_params=model_params.litellm_params.model_dump(exclude_none=True),
+        model_info=model_params.model_info.model_dump(exclude_none=True),
+        created_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+        updated_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+    )
+
+
+async def _delete_model_from_config(
+    model_id: str,
+    proxy_config: _ConfigStateStore,
+    llm_router: Router | None,
+) -> dict | None:
+    """Remove a model from the in-memory router and config.yaml.
+
+    Returns the removed config entry dict, or None if not found.
+    """
+    if llm_router is not None:
+        llm_router.apply(ChangeSet(delete=[model_id]))
+
+    model_list: Final = _config_model_list(proxy_config.get_config_state())
+    removed_entry: Final = next((m for m in model_list if _config_entry_id(m) == model_id), None)
+    if removed_entry is None:
+        return None
+
+    await _persist_config_model_list(proxy_config, [m for m in model_list if _config_entry_id(m) != model_id])
+    return removed_entry
+
+
+async def _update_model_in_config(
+    model_id: str,
+    model_params: updateDeployment,
+    proxy_config: _ConfigStateStore,
+    llm_router: Router | None,
+) -> dict | None:
+    """Merge updated fields into an existing config.yaml model entry.
+
+    Returns the updated entry dict, or None if not found.
+    """
+    model_list: Final = _config_model_list(proxy_config.get_config_state())
+    target_idx: Final = next((i for i, m in enumerate(model_list) if _config_entry_id(m) == model_id), None)
+    if target_idx is None:
+        return None
+
+    entry: Final = dict(model_list[target_idx])
+    if model_params.model_name is not None:
+        entry["model_name"] = model_params.model_name
+    if model_params.litellm_params is not None:
+        entry["litellm_params"] = {
+            **(entry.get("litellm_params") or {}),
+            **model_params.litellm_params.model_dump(exclude_unset=True, exclude_none=True),
+        }
+    model_info: Final = dict(entry.get("model_info") or {})
+    if model_params.model_info is not None:
+        model_info.update(model_params.model_info.model_dump(exclude_unset=True, exclude_none=True))
+    model_info["id"] = model_id
+    entry["model_info"] = model_info
+
+    model_list[target_idx] = entry
+    await _persist_config_model_list(proxy_config, model_list)
+
+    # Re-upsert into the live router so traffic picks up changes immediately
+    if llm_router is not None:
+        llm_router.apply(ChangeSet(upsert=[Deployment(**entry)]))
+
+    return entry
+
+
+async def _add_new_model_config_only(
+    model_params: Deployment,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_config: _ConfigStateStore,
+    llm_router: Router | None,
+) -> LiteLLM_ProxyModelTable:
+    _require_config_only_admin(user_api_key_dict)
+    # Team-scoped models require the DB for team management.
+    if model_params.model_info.team_id is not None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "Team-scoped models require a database connection."},
+        )
+    async with _config_write_lock:
+        return await _add_model_to_config(
+            model_params=model_params,
+            user_api_key_dict=user_api_key_dict,
+            proxy_config=proxy_config,
+            llm_router=llm_router,
+        )
+
+
+async def _delete_model_config_only(
+    model_id: str,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_config: _ConfigStateStore,
+    llm_router: Router | None,
+) -> dict[str, str]:
+    _require_config_only_admin(user_api_key_dict)
+    async with _config_write_lock:
+        removed: Final = await _delete_model_from_config(
+            model_id=model_id, proxy_config=proxy_config, llm_router=llm_router
+        )
+    if removed is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"Model with id={model_id} not found in config"},
+        )
+    return {"message": f"Model: {model_id} deleted successfully"}
+
+
+async def _update_model_config_only(
+    model_id: str,
+    model_params: updateDeployment,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_config: _ConfigStateStore,
+    llm_router: Router | None,
+) -> dict:
+    _require_config_only_admin(user_api_key_dict)
+    async with _config_write_lock:
+        updated: Final = await _update_model_in_config(
+            model_id=model_id, model_params=model_params, proxy_config=proxy_config, llm_router=llm_router
+        )
+    if updated is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"Model with id={model_id} not found in config"},
+        )
+    return updated
+
+
+async def _patch_model_config_only(
+    model_id: str,
+    patch_data: updateDeployment,
+    user_api_key_dict: UserAPIKeyAuth,
+    proxy_config: _ConfigStateStore,
+    llm_router: Router | None,
+) -> dict:
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise ProxyException(
+            message=_CONFIG_ONLY_ADMIN_ERROR,
+            type=ProxyErrorTypes.auth_error,
+            code=status.HTTP_403_FORBIDDEN,
+            param=None,
+        )
+    async with _config_write_lock:
+        updated: Final = await _update_model_in_config(
+            model_id=model_id, model_params=patch_data, proxy_config=proxy_config, llm_router=llm_router
+        )
+    if updated is None:
+        raise ProxyException(
+            message=f"Model {model_id} not found in config.",
+            type=ProxyErrorTypes.not_found_error,
+            code=status.HTTP_404_NOT_FOUND,
+            param=None,
+        )
+    return updated
 
 
 async def _update_team_model_in_db(
@@ -3082,6 +3319,14 @@ async def delete_model(
             user_api_key_cache,
         )
 
+        if not _is_db_model_storage(prisma_client, store_model_in_db):
+            return await _delete_model_config_only(
+                model_id=model_info.id,
+                user_api_key_dict=user_api_key_dict,
+                proxy_config=proxy_config,
+                llm_router=llm_router,
+            )
+
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
@@ -3286,6 +3531,14 @@ async def add_new_model(
     )
 
     try:
+        if not _is_db_model_storage(prisma_client, store_model_in_db):
+            return await _add_new_model_config_only(
+                model_params=model_params,
+                user_api_key_dict=user_api_key_dict,
+                proxy_config=proxy_config,
+                llm_router=llm_router,
+            )
+
         if prisma_client is None:
             raise HTTPException(
                 status_code=500,
@@ -3472,6 +3725,7 @@ async def update_model(
     Old endpoint for model update. Makes a PUT request.
 
     Use `/model/{model_id}/update` to PATCH the stored model in db.
+    Also supports config-only mode when no database is connected.
     """
     from litellm.proxy.proxy_server import (
         LITELLM_PROXY_ADMIN_NAME,
@@ -3479,20 +3733,13 @@ async def update_model(
         llm_router,
         premium_user,
         prisma_client,
+        proxy_config,
         request_caller_aliases,
         store_model_in_db,
         user_api_key_cache,
     )
 
     try:
-        if prisma_client is None:
-            raise HTTPException(
-                status_code=500,
-                detail={
-                    "error": "No DB Connected. Here's how to do it - https://docs.litellm.ai/docs/proxy/virtual_keys"
-                },
-            )
-
         _model_id: str | None = None
         _model_info: Final[ModelInfo | None] = getattr(model_params, "model_info", None)
         if _model_info is None:
@@ -3501,6 +3748,23 @@ async def update_model(
         _model_id = _model_info.id
         if _model_id is None:
             raise Exception("model_info.id not provided")
+
+        if not _is_db_model_storage(prisma_client, store_model_in_db):
+            return await _update_model_config_only(
+                model_id=_model_id,
+                model_params=model_params,
+                user_api_key_dict=user_api_key_dict,
+                proxy_config=proxy_config,
+                llm_router=llm_router,
+            )
+
+        if prisma_client is None:
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "error": "No DB Connected. Here's how to do it - https://docs.litellm.ai/docs/proxy/virtual_keys"
+                },
+            )
 
         _existing_litellm_params = await ModelRepository(prisma_client).table.find_unique(where={"model_id": _model_id})
 
