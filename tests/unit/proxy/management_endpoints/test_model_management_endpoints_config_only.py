@@ -94,7 +94,7 @@ async def test_add_serves_the_model_and_persists_it_with_its_id(config_only_prox
 
     assert result.model_id == "new-id"
     assert result.model_name == "gpt-4o"
-    assert config_only_proxy.router.get_deployment(model_id="new-id") is not None
+    assert config_only_proxy.router.registry().deployment("new-id") is not None
     saved = config_only_proxy.saved()
     assert config_only_proxy.saved_ids() == ["paid-route", "qwen-id", "new-id"]
     assert saved["model_list"][2]["litellm_params"]["model"] == "openai/gpt-4o"
@@ -109,14 +109,14 @@ async def test_add_generates_and_persists_an_id_when_none_is_given(config_only_p
 
     assert result.model_id
     assert config_only_proxy.saved_ids()[-1] == result.model_id
-    assert config_only_proxy.router.get_deployment(model_id=result.model_id) is not None
+    assert config_only_proxy.router.registry().deployment(result.model_id) is not None
 
 
 @pytest.mark.asyncio
 async def test_add_keeps_the_paid_wildcard_route_serving(config_only_proxy: ConfigOnlyProxy):
     await add_new_model(model_params=_new_model(id="new-id"), user_api_key_dict=ADMIN)
 
-    paid = config_only_proxy.router.get_deployment(model_id="paid-route")
+    paid = config_only_proxy.router.registry().deployment("paid-route")
     assert paid is not None
     assert paid.litellm_params.api_base == "http://x402-buyer.llm.svc.cluster.local:8402/v1"
 
@@ -129,7 +129,7 @@ async def test_add_rejects_a_team_scoped_model(config_only_proxy: ConfigOnlyProx
     assert exc_info.value.code == "400"
     assert "Team-scoped" in str(exc_info.value.message)
     assert config_only_proxy.saved_ids() == ["paid-route", "qwen-id"]
-    assert config_only_proxy.router.get_deployment(model_id="team-model") is None
+    assert config_only_proxy.router.registry().deployment("team-model") is None
 
 
 @pytest.mark.asyncio
@@ -137,7 +137,7 @@ async def test_delete_stops_serving_and_unpersists_only_that_model(config_only_p
     result = await delete_model(model_info=ModelInfoDelete(id="qwen-id"), user_api_key_dict=ADMIN)
 
     assert result == {"message": "Model: qwen-id deleted successfully"}
-    assert config_only_proxy.router.get_deployment(model_id="qwen-id") is None
+    assert config_only_proxy.router.registry().deployment("qwen-id") is None
     assert config_only_proxy.saved_ids() == ["paid-route"]
     assert config_only_proxy.saved()["general_settings"] == GENERAL_SETTINGS
 
@@ -170,7 +170,7 @@ async def test_update_merges_params_renames_and_reupserts(config_only_proxy: Con
         "api_base": "http://ollama:11434/v1",
         "api_key": "k",
     }
-    live = config_only_proxy.router.get_deployment(model_id="qwen-id")
+    live = config_only_proxy.router.registry().deployment("qwen-id")
     assert live is not None
     assert live.model_name == "qwen-renamed"
     assert live.litellm_params.model == "openai/qwen2"
@@ -199,7 +199,7 @@ async def test_patch_updates_by_path_id(config_only_proxy: ConfigOnlyProxy):
 
     assert result["model_info"]["id"] == "qwen-id"
     assert config_only_proxy.saved()["model_list"][1]["litellm_params"]["api_base"] == "http://other:11434/v1"
-    live = config_only_proxy.router.get_deployment(model_id="qwen-id")
+    live = config_only_proxy.router.registry().deployment("qwen-id")
     assert live is not None
     assert live.litellm_params.api_base == "http://other:11434/v1"
 
@@ -240,7 +240,7 @@ async def test_non_admins_cannot_manage_models_without_a_db(config_only_proxy: C
 
     assert exc_info.value.code == "403"
     assert config_only_proxy.config_path.read_text() == original
-    assert config_only_proxy.router.get_deployment(model_id="qwen-id").model_name == "qwen"
+    assert config_only_proxy.router.registry().deployment("qwen-id").model_name == "qwen"
 
 
 @pytest.mark.asyncio
@@ -268,4 +268,4 @@ async def test_db_mode_keeps_upstream_db_path(config_only_proxy: ConfigOnlyProxy
     assert "not found in db" in str(exc_info.value.message)
     prisma.db.litellm_proxymodeltable.find_unique.assert_awaited_once()
     assert config_only_proxy.config_path.read_text() == original
-    assert config_only_proxy.router.get_deployment(model_id="qwen-id") is not None
+    assert config_only_proxy.router.registry().deployment("qwen-id") is not None

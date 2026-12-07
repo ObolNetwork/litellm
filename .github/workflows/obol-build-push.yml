@@ -52,6 +52,8 @@ jobs:
   # Upstream's Dockerfile (since ~v1.9x) builds litellm as a maturin wheel with a
   # Rust extension, compiles pgbouncer and the admin UI. Each arch builds on a
   # native runner: compiling the Rust crate under QEMU takes hours.
+  # Upstream moved the Dockerfile to litellm/deploy/docker/Dockerfile (the build
+  # context stays the repo root; BuildKit picks up Dockerfile.dockerignore next to it).
   build-amd64:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -86,7 +88,10 @@ jobs:
         uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
           context: .
+          file: litellm/deploy/docker/Dockerfile
           platforms: linux/amd64
+          build-args: |
+            LITELLM_RELEASE_TAG=${{ needs.meta.outputs.version }}
           push: true
           tags: ${{ steps.tags.outputs.tags }}
           labels: ${{ needs.meta.outputs.labels }}
@@ -127,7 +132,10 @@ jobs:
         uses: docker/build-push-action@d08e5c354a6adb9ed34480a06d141179aa583294 # v7.0.0
         with:
           context: .
+          file: litellm/deploy/docker/Dockerfile
           platforms: linux/arm64
+          build-args: |
+            LITELLM_RELEASE_TAG=${{ needs.meta.outputs.version }}
           push: true
           tags: ${{ steps.tags.outputs.tags }}
           labels: ${{ needs.meta.outputs.labels }}
